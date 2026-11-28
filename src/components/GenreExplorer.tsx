@@ -24,13 +24,17 @@ export const GenreExplorer: React.FC<GenreExplorerProps> = ({
   flippedQuickFacts,
   onFlipQuickFact,
 }) => {
-  const [filter, setFilter] = useState<'cocok' | GenreCategory>('cocok');
+  const [filter, setFilter] = useState<'cocok' | GenreCategory>('semua');
   const [revealedCards, setRevealedCards] = useState<string[]>([]);
 
   const filteredGenres = MUSIC_GENRES.filter((genre) => {
     if (filter === 'cocok') return genre.moodFit.includes(mood);
     if (filter === 'semua') return true;
     return genre.category === filter;
+  }).sort((a, b) => {
+    const aFit = a.moodFit.includes(mood) ? 0 : 1;
+    const bFit = b.moodFit.includes(mood) ? 0 : 1;
+    return aFit - bFit;
   });
 
   const handleCardFlip = (cardId: string) => {

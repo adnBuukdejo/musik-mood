@@ -1,4 +1,5 @@
 import {useCallback, useEffect, useMemo, useState} from 'react';
+import {Pause, Volume2} from 'lucide-react';
 import {AmbientTrackId, GenreInfo, MoodId} from './types/music';
 import {MUSIC_GENRES} from './data/musicGenres';
 import {BADGE_LIST} from './data/quizzesAndBadges';
@@ -62,10 +63,23 @@ export default function App() {
   const [restModalOpen, setRestModalOpen] = useState(false);
   const [isBreakAlertMode, setIsBreakAlertMode] = useState(false);
   const [activeAmbientTrack, setActiveAmbientTrack] = useState<AmbientTrackId | null>(null);
-  const [ambientVolume, setAmbientVolume] = useState(0.35);
+  const [ambientVolume, setAmbientVolume] = useState(0.55);
   const [secondsUntilBreak, setSecondsUntilBreak] = useState(progress.breakIntervalMin * 60);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
+
+  // Global first-gesture audio unlock
+  useEffect(() => {
+    const handleUnlock = () => {
+      audioEngine.unlockSync();
+    };
+    window.addEventListener('pointerdown', handleUnlock, {passive: true});
+    window.addEventListener('keydown', handleUnlock, {passive: true});
+    return () => {
+      window.removeEventListener('pointerdown', handleUnlock);
+      window.removeEventListener('keydown', handleUnlock);
+    };
+  }, []);
 
   // Sync dark mode class on <html>
   useEffect(() => {
@@ -156,12 +170,14 @@ export default function App() {
   };
 
   const handleToggleGenrePreview = (genre: GenreInfo) => {
+    audioEngine.unlockSync();
     if (activePreviewId === genre.id) {
       audioEngine.stopPreview();
       setActivePreviewId(null);
     } else {
       audioEngine.startGenrePreview(genre.id, genre.audioPreset);
       setActivePreviewId(genre.id);
+      showToast(`Memutar contoh nada ${genre.name}`);
     }
   };
 
@@ -244,6 +260,7 @@ export default function App() {
   };
 
   const handleSelectAmbient = (track: AmbientTrackId | null) => {
+    audioEngine.unlockSync();
     if (!track) {
       audioEngine.stopAmbient();
       setActiveAmbientTrack(null);
@@ -274,6 +291,7 @@ export default function App() {
   }, [showToast]);
 
   const handleTriggerTestBreak = () => {
+    audioEngine.unlockSync();
     setIsBreakAlertMode(true);
     setRestModalOpen(true);
     if (!activeAmbientTrack) {
@@ -282,10 +300,19 @@ export default function App() {
     }
   };
 
+  const activePreviewLabel = useMemo(() => {
+    if (!activePreviewId) return null;
+    if (activePreviewId === 'sound-lab') return 'Studio Campur Nada';
+    if (activePreviewId.startsWith('quiz-')) return 'Contoh Suara Kuis';
+    const g = MUSIC_GENRES.find((item) => item.id === activePreviewId);
+    return g ? `Contoh Nada ${g.name}` : 'Sedang Memutar Nada';
+  }, [activePreviewId]);
+
   return (
     <div className="min-h-screen bg-[#F6FBF9] text-slate-800 transition-colors duration-300 dark:bg-[#0E1525] dark:text-slate-100">
       <Navbar
         onOpenRestSpace={() => {
+          audioEngine.unlockSync();
           setIsBreakAlertMode(false);
           setRestModalOpen(true);
         }}
@@ -307,6 +334,7 @@ export default function App() {
           breakIntervalMin={progress.breakIntervalMin}
           isAmbientPlaying={activeAmbientTrack !== null}
           onOpenRestSpace={() => {
+            audioEngine.unlockSync();
             setIsBreakAlertMode(false);
             setRestModalOpen(true);
           }}
@@ -357,6 +385,7 @@ export default function App() {
             <button
               type="button"
               onClick={() => {
+                audioEngine.unlockSync();
                 setIsBreakAlertMode(false);
                 setRestModalOpen(true);
               }}
@@ -410,6 +439,33 @@ export default function App() {
         onCompleteBreakSession={handleCompleteBreakSession}
         onTriggerTestBreak={handleTriggerTestBreak}
       />
+
+      {/* Compact Active Audio Floating Controller when audio is playing */}
+      {(activePreviewLabel || activeAmbientTrack) && (
+        <div className="fixed bottom-4 left-4 z-40 flex flex-wrap items-center gap-3 rounded-2xl border border-teal-200 bg-white/95 px-4 py-2.5 shadow-lg backdrop-blur-sm dark:border-slate-700 dark:bg-[#17253B]/95">
+          <Volume2 className="h-4 w-4 text-teal-600 dark:text-teal-300" />
+          <span className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+            {activePreviewLabel || 'Musik Latar Penenang'}
+          </span>
+          <button
+            type="button"
+            onClick={() => {
+              if (activePreviewLabel) {
+                audioEngine.stopPreview();
+                setActivePreviewId(null);
+              }
+              if (activeAmbientTrack) {
+                audioEngine.stopAmbient();
+                setActiveAmbientTrack(null);
+              }
+            }}
+            className="inline-flex items-center gap-1 rounded-lg bg-slate-100 px-2.5 py-1 text-xs font-semibold text-slate-700 hover:bg-slate-200 dark:bg-slate-800 dark:text-slate-200"
+          >
+            <Pause className="h-3 w-3" />
+            <span>Hentikan</span>
+          </button>
+        </div>
+      )}
 
       {/* Gentle non-intrusive feedback toast */}
       {toastMessage && (

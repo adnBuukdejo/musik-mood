@@ -33,55 +33,62 @@ export const SoundLab: React.FC<SoundLabProps> = ({
     MUSIC_GENRES.find((g) => g.id === labState.presetGenreId) || MUSIC_GENRES[0];
 
   useEffect(() => {
-    if (activePreviewId && activePreviewId !== 'sound-lab' && isPlaying) {
+    if (activePreviewId !== 'sound-lab' && isPlaying) {
       setIsPlaying(false);
     }
   }, [activePreviewId, isPlaying]);
 
-  useEffect(() => {
-    if (isPlaying) {
-      audioEngine.startSoundLab(labState, (step) => setCurrentStep(step));
-    }
-    return () => {
-      if (isPlaying) {
-        audioEngine.stopPreview();
-      }
-    };
-  }, [isPlaying, labState]);
-
   const togglePlay = () => {
+    audioEngine.unlockSync();
     if (isPlaying) {
       audioEngine.stopPreview();
+      onStopOtherAudio();
       setIsPlaying(false);
     } else {
-      onStopOtherAudio();
       onUseStudio();
       setIsPlaying(true);
+      audioEngine.startSoundLab(labState, (step) => setCurrentStep(step));
     }
   };
 
   const selectPreset = (genreId: string) => {
     const genre = MUSIC_GENRES.find((g) => g.id === genreId);
     if (!genre) return;
-    setLabState((prev) => ({
-      ...prev,
+    const nextState: SoundLabState = {
+      ...labState,
       presetGenreId: genreId,
       bpm: genre.audioPreset.bpm,
       layers: {
-        ...prev.layers,
+        ...labState.layers,
         rain: Boolean(genre.audioPreset.ambienceRain),
       },
-    }));
+    };
+    setLabState(nextState);
+    if (isPlaying) {
+      audioEngine.updateSoundLab(nextState);
+    }
+  };
+
+  const handleBpmChange = (newBpm: number) => {
+    const nextState: SoundLabState = {...labState, bpm: newBpm};
+    setLabState(nextState);
+    if (isPlaying) {
+      audioEngine.updateSoundLab(nextState);
+    }
   };
 
   const toggleLayer = (key: keyof SoundLabState['layers']) => {
-    setLabState((prev) => ({
-      ...prev,
+    const nextState: SoundLabState = {
+      ...labState,
       layers: {
-        ...prev.layers,
-        [key]: !prev.layers[key],
+        ...labState.layers,
+        [key]: !labState.layers[key],
       },
-    }));
+    };
+    setLabState(nextState);
+    if (isPlaying) {
+      audioEngine.updateSoundLab(nextState);
+    }
   };
 
   const getTempoDescription = (bpm: number) => {
@@ -232,9 +239,7 @@ export const SoundLab: React.FC<SoundLabProps> = ({
                 min={58}
                 max={132}
                 value={labState.bpm}
-                onChange={(e) =>
-                  setLabState((prev) => ({...prev, bpm: Number(e.target.value)}))
-                }
+                onChange={(e) => handleBpmChange(Number(e.target.value))}
                 className="mt-2.5 h-2 w-full cursor-pointer accent-teal-600"
               />
               <div className="mt-1 flex justify-between text-xs text-slate-400">
