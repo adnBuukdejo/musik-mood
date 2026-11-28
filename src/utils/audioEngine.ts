@@ -1,305 +1,340 @@
 import {AmbientTrackId, AudioSynthPreset, SoundLabState} from '../types/music';
 import {MUSIC_GENRES} from '../data/musicGenres';
 
-class CalmAudioEngine {
-  private ctx: AudioContext | null = null;
-  private masterGain: GainNode | null = null;
-  private compressor: DynamicsCompressorNode | null = null;
+const SAMPLE_RATE = 22050;
 
-  private loopTimer: number | null = null;
-  private step = 0;
-  private isPreviewPlaying = false;
-  private activePreviewId: string | null = null;
-  private currentLabState: SoundLabState | null = null;
-  private currentLabBpm = 78;
+function encodePcmWavDataUri(samples: Float32Array, sampleRate = SAMPLE_RATE): string {
+  const numSamples = samples.length;
+  const buffer = new ArrayBuffer(44 + numSamples * 2);
+  const view = new DataView(buffer);
 
-  private ambientTimer: number | null = null;
-  private ambientGain: GainNode | null = null;
-  private ambientNoiseSource: AudioBufferSourceNode | null = null;
-  private activeAmbientTrack: AmbientTrackId | null = null;
-  private ambientVolume = 0.55;
-
-  private fallbackAudioEl: HTMLAudioElement | null = null;
-  private fallbackAmbientEl: HTMLAudioElement | null = null;
-  private fallbackBlobUrls: string[] = [];
-
-  private onStepCallback: ((step: number) => void) | null = null;
-
-  /**
-   * Synchronously creates and unlocks AudioContext inside a user gesture.
-   */
-  public unlockSync(): AudioContext | null {
-    if (typeof window === 'undefined') return null;
-    const AudioCtx =
-      window.AudioContext ||
-      (window as unknown as {webkitAudioContext?: typeof AudioContext}).webkitAudioContext;
-    if (!AudioCtx) return null;
-
-    if (!this.ctx) {
-      this.ctx = new AudioCtx();
+  const writeStr = (offset: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(offset + i, str.charCodeAt(i));
     }
+  };
 
-    if (!this.compressor || !this.masterGain) {
-      this.compressor = this.ctx.createDynamicsCompressor();
-      this.compressor.threshold.setValueAtTime(-16, this.ctx.currentTime);
-      this.compressor.knee.setValueAtTime(18, this.ctx.currentTime);
-      this.compressor.ratio.setValueAtTime(4, this.ctx.currentTime);
-      this.compressor.attack.setValueAtTime(0.005, this.ctx.currentTime);
-      this.compressor.release.setValueAtTime(0.15, this.ctx.currentTime);
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples * 2, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // Mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true);
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples * 2, true);
 
-      this.masterGain = this.ctx.createGain();
-      this.masterGain.gain.setValueAtTime(0.9, this.ctx.currentTime);
-      this.masterGain.connect(this.compressor);
-      this.compressor.connect(this.ctx.destination);
-    }
-
-    if (this.ctx.state === 'suspended') {
-      void this.ctx.resume().catch(() => {});
-    }
-
-    // Silent 1-sample buffer kick to unlock Safari / iOS / iframe audio
-    try {
-      const buffer = this.ctx.createBuffer(1, 1, 22050);
-      const source = this.ctx.createBufferSource();
-      source.buffer = buffer;
-      source.connect(this.ctx.destination);
-      source.start(0);
-    } catch {
-      // Ignore unlock errors
-    }
-
-    return this.ctx;
+  for (let i = 0; i < numSamples; i++) {
+    const s = Math.max(-0.96, Math.min(0.96, samples[i]));
+    view.setInt16(44 + i * 2, s < 0 ? Math.floor(s * 32768) : Math.floor(s * 32767), true);
   }
 
-  private getOutputNode(): AudioNode | null {
-    const ctx = this.unlockSync();
-    if (!ctx) return null;
-    return this.masterGain || ctx.destination;
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
   }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
 
-  private playTone(
-    freq: number,
-    durationSec: number,
-    waveform: OscillatorType,
-    volume: number,
-    delaySec = 0,
-    filterFreq = 2600,
-    detuneCents = 0
-  ) {
-    const ctx = this.ctx;
-    const out = this.getOutputNode();
-    if (!ctx || !out || ctx.state !== 'running') return;
+function addNote(
+  buf: Float32Array,
+  startSec: number,
+  durSec: number,
+  freq: number,
+  amp: number,
+  timbre: 'piano' | 'pluck' | 'bass' | 'gamelan' | 'guitar' | 'pad'
+) {
+  const startIdx = Math.floor(startSec * SAMPLE_RATE);
+  const len = Math.floor(durSec * SAMPLE_RATE);
+  const total = buf.length;
 
-    const now = ctx.currentTime + delaySec + 0.015;
-    const osc = ctx.createOscillator();
-    const filter = ctx.createBiquadFilter();
-    const gain = ctx.createGain();
+  for (let i = 0; i < len; i++) {
+    const idx = (startIdx + i) % total;
+    const t = i / SAMPLE_RATE;
 
-    osc.type = waveform;
-    osc.frequency.setValueAtTime(freq, now);
-    if (detuneCents !== 0) {
-      osc.detune.setValueAtTime(detuneCents, now);
-    }
-
-    filter.type = 'lowpass';
-    filter.frequency.setValueAtTime(filterFreq, now);
-
-    gain.gain.setValueAtTime(0.0001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.018);
-    gain.gain.exponentialRampToValueAtTime(0.0001, now + Math.max(0.06, durationSec));
-
-    osc.connect(filter);
-    filter.connect(gain);
-    gain.connect(out);
-
-    osc.start(now);
-    osc.stop(now + durationSec + 0.04);
-  }
-
-  private playSoftPercussion(kind: 'kick' | 'hat' | 'rim', volume = 0.28) {
-    const ctx = this.ctx;
-    const out = this.getOutputNode();
-    if (!ctx || !out || ctx.state !== 'running') return;
-    const now = ctx.currentTime + 0.015;
-
-    if (kind === 'kick') {
-      const osc = ctx.createOscillator();
-      const gain = ctx.createGain();
-      osc.type = 'sine';
-      osc.frequency.setValueAtTime(140, now);
-      osc.frequency.exponentialRampToValueAtTime(45, now + 0.16);
-      gain.gain.setValueAtTime(volume, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
-      osc.connect(gain);
-      gain.connect(out);
-      osc.start(now);
-      osc.stop(now + 0.2);
-    } else if (kind === 'hat') {
-      const bufferSize = Math.floor(ctx.sampleRate * 0.055);
-      const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-      const data = buffer.getChannelData(0);
-      for (let i = 0; i < bufferSize; i++) {
-        data[i] = (Math.random() * 2 - 1) * Math.exp(-i / (bufferSize * 0.35));
-      }
-      const noise = ctx.createBufferSource();
-      noise.buffer = buffer;
-      const filter = ctx.createBiquadFilter();
-      filter.type = 'highpass';
-      filter.frequency.setValueAtTime(4400, now);
-      const gain = ctx.createGain();
-      gain.gain.setValueAtTime(volume * 0.55, now);
-      gain.gain.exponentialRampToValueAtTime(0.001, now + 0.055);
-      noise.connect(filter);
-      filter.connect(gain);
-      gain.connect(out);
-      noise.start(now);
+    let env = 1;
+    if (timbre === 'pad') {
+      const attack = Math.min(1, t / 0.35);
+      const release = Math.min(1, (durSec - t) / 0.45);
+      env = attack * Math.max(0, release);
+    } else if (timbre === 'pluck' || timbre === 'guitar') {
+      env = Math.min(1, t / 0.008) * Math.exp(-t * 5.2);
+    } else if (timbre === 'gamelan') {
+      env = Math.min(1, t / 0.006) * Math.exp(-t * 2.4);
+    } else if (timbre === 'bass') {
+      env = Math.min(1, t / 0.015) * Math.exp(-t * 2.8);
     } else {
-      this.playTone(680, 0.075, 'triangle', volume * 0.6, 0, 2200);
+      env = Math.min(1, t / 0.014) * Math.exp(-t * 3.1);
+    }
+
+    let wave = 0;
+    const w = 2 * Math.PI * freq * t;
+    if (timbre === 'piano') {
+      wave = Math.sin(w) * 0.72 + Math.sin(w * 2) * 0.22 + Math.sin(w * 3) * 0.06;
+    } else if (timbre === 'gamelan') {
+      wave =
+        Math.sin(w) * 0.65 +
+        Math.sin(w * 1.004) * 0.25 +
+        Math.sin(w * 2.0) * 0.14;
+    } else if (timbre === 'guitar') {
+      const raw = Math.sin(w) + 0.45 * Math.sin(w * 2) + 0.25 * Math.sin(w * 3);
+      wave = Math.tanh(raw * 1.35) * 0.75;
+    } else if (timbre === 'bass') {
+      wave = Math.sin(w) * 0.85 + Math.sin(w * 2) * 0.15;
+    } else if (timbre === 'pluck') {
+      wave = Math.sin(w) * 0.6 + Math.sin(w * 2) * 0.28 + Math.sin(w * 4) * 0.12;
+    } else {
+      wave = Math.sin(w) * 0.8 + Math.sin(w * 1.5) * 0.12;
+    }
+
+    buf[idx] += wave * amp * env;
+  }
+}
+
+function addDrum(buf: Float32Array, startSec: number, kind: 'kick' | 'snare' | 'hat', amp: number) {
+  const startIdx = Math.floor(startSec * SAMPLE_RATE);
+  const total = buf.length;
+
+  if (kind === 'kick') {
+    const len = Math.floor(0.18 * SAMPLE_RATE);
+    for (let i = 0; i < len; i++) {
+      const t = i / SAMPLE_RATE;
+      const freq = 135 * Math.exp(-t * 18) + 42;
+      const env = Math.exp(-t * 14);
+      buf[(startIdx + i) % total] += Math.sin(2 * Math.PI * freq * t) * amp * env;
+    }
+  } else if (kind === 'snare') {
+    const len = Math.floor(0.12 * SAMPLE_RATE);
+    let seed = (startIdx * 1103515245 + 12345) & 0x7fffffff;
+    for (let i = 0; i < len; i++) {
+      const t = i / SAMPLE_RATE;
+      seed = (seed * 1103515245 + 12345) & 0x7fffffff;
+      const noise = (seed / 0x7fffffff) * 2 - 1;
+      const body = Math.sin(2 * Math.PI * 190 * t) * 0.4;
+      const env = Math.exp(-t * 24);
+      buf[(startIdx + i) % total] += (noise * 0.6 + body) * amp * env;
+    }
+  } else {
+    const len = Math.floor(0.045 * SAMPLE_RATE);
+    let seed = (startIdx * 48271 + 7) & 0x7fffffff;
+    for (let i = 0; i < len; i++) {
+      const t = i / SAMPLE_RATE;
+      seed = (seed * 48271) & 0x7fffffff;
+      const noise = (seed / 0x7fffffff) * 2 - 1;
+      const env = Math.exp(-t * 55);
+      buf[(startIdx + i) % total] += noise * amp * env;
     }
   }
+}
 
-  private playSoftRainTick(volume = 0.12) {
-    const ctx = this.ctx;
-    const out = this.getOutputNode();
-    if (!ctx || !out || ctx.state !== 'running') return;
-    const now = ctx.currentTime + 0.015;
-    const bufferSize = Math.floor(ctx.sampleRate * 0.42);
-    const buffer = ctx.createBuffer(1, bufferSize, ctx.sampleRate);
-    const data = buffer.getChannelData(0);
-    for (let i = 0; i < bufferSize; i++) {
-      data[i] = (Math.random() * 2 - 1) * 0.55;
-    }
-    const noise = ctx.createBufferSource();
-    noise.buffer = buffer;
-    const filter = ctx.createBiquadFilter();
-    filter.type = 'bandpass';
-    filter.frequency.setValueAtTime(1400, now);
-    filter.Q.setValueAtTime(0.7, now);
+function addRainLayer(buf: Float32Array, amp: number) {
+  let b0 = 0;
+  let b1 = 0;
+  let seed = 1337;
+  for (let i = 0; i < buf.length; i++) {
+    seed = (seed * 1664525 + 1013904223) & 0x7fffffff;
+    const white = (seed / 0x7fffffff) * 2 - 1;
+    b0 = 0.985 * b0 + white * 0.04;
+    b1 = 0.92 * b1 + white * 0.08;
+    buf[i] += (b0 + b1) * amp;
+  }
+}
 
-    const gain = ctx.createGain();
-    gain.gain.setValueAtTime(0.001, now);
-    gain.gain.linearRampToValueAtTime(volume, now + 0.08);
-    gain.gain.linearRampToValueAtTime(0.001, now + 0.4);
+function renderPresetToWavUri(preset: AudioSynthPreset, layers = {melody: true, bass: true, rhythm: true, rain: Boolean(preset.ambienceRain)}, customBpm?: number): string {
+  const bpm = customBpm || preset.bpm;
+  const stepDur = 60 / bpm / 2; // eighth note
+  const numSteps = 16; // 4 bars of 4 eighth notes = clean seamless loop
+  const totalSec = numSteps * stepDur;
+  const buf = new Float32Array(Math.floor(totalSec * SAMPLE_RATE));
 
-    noise.connect(filter);
-    filter.connect(gain);
-    gain.connect(out);
-    noise.start(now);
+  if (layers.rain) {
+    addRainLayer(buf, 0.09);
   }
 
-  /**
-   * Builds a genuine PCM WAV Blob URL as fallback when Web Audio is unavailable/suspended.
-   */
-  private createFallbackWavUrl(preset: AudioSynthPreset): string {
-    const sampleRate = 22050;
-    const durationSec = 4;
-    const totalSamples = sampleRate * durationSec;
-    const samples = new Float32Array(totalSamples);
+  for (let s = 0; s < numSteps; s++) {
+    const t = s * stepDur;
+    const barIdx = Math.floor(s / 4) % preset.chordIntervals.length;
+    const beatInBar = s % 4;
+    const chord = preset.chordIntervals[barIdx];
+    const bassFreq = preset.bassPattern[barIdx];
+    const melFreq = preset.scale[(s + barIdx) % preset.scale.length];
 
-    const stepDur = 60 / preset.bpm / 2;
-    const totalSteps = Math.floor(durationSec / stepDur);
-
-    for (let s = 0; s < totalSteps; s++) {
-      const startSample = Math.floor(s * stepDur * sampleRate);
-      const barIdx = Math.floor(s / 4) % preset.chordIntervals.length;
-      const beatInBar = s % 4;
-      const chord = preset.chordIntervals[barIdx];
-      const mel = preset.scale[(s + barIdx) % preset.scale.length];
-      const bass = preset.bassPattern[barIdx];
-
-      const noteFreqs = beatInBar === 0 ? [bass, ...chord.slice(0, 2), mel] : [mel];
-      const noteLenSamples = Math.floor(stepDur * 1.4 * sampleRate);
-
-      for (let i = 0; i < noteLenSamples && startSample + i < totalSamples; i++) {
-        const t = i / sampleRate;
-        const env = Math.min(1, t / 0.02) * Math.exp(-t * 3.5);
-        let val = 0;
-        for (const f of noteFreqs) {
-          val += Math.sin(2 * Math.PI * f * t) * 0.16;
+    if (preset.rhythmType === 'reggae') {
+      if (layers.bass && beatInBar === 0) {
+        addNote(buf, t, stepDur * 1.8, bassFreq, 0.34, 'bass');
+      }
+      if (layers.melody && (beatInBar === 1 || beatInBar === 3)) {
+        chord.forEach((f) => addNote(buf, t, 0.16, f, 0.14, 'pluck'));
+      }
+      if (layers.rhythm) {
+        if (beatInBar === 0) addDrum(buf, t, 'kick', 0.32);
+        if (beatInBar === 2) addDrum(buf, t, 'snare', 0.2);
+      }
+    } else if (preset.rhythmType === 'nusantara') {
+      if (layers.melody) {
+        const gNote = preset.scale[(s * 2 + barIdx) % preset.scale.length];
+        addNote(buf, t, stepDur * 1.7, gNote, 0.24, 'gamelan');
+      }
+      if (layers.bass && s % 8 === 0) {
+        addNote(buf, t, stepDur * 4, bassFreq * 0.75, 0.32, 'gamelan');
+      }
+      if (layers.rhythm && beatInBar === 2) {
+        addDrum(buf, t, 'snare', 0.14);
+      }
+    } else if (preset.rhythmType === 'klasik') {
+      if (layers.melody) {
+        const arp = chord[beatInBar % chord.length];
+        addNote(buf, t, stepDur * 1.4, arp, 0.24, 'piano');
+      }
+      if (layers.bass && beatInBar === 0) {
+        addNote(buf, t, stepDur * 2.5, bassFreq, 0.26, 'bass');
+      }
+    } else if (preset.rhythmType === 'rock') {
+      if (layers.melody) {
+        chord.slice(0, 2).forEach((f) => addNote(buf, t, stepDur * 0.9, f, 0.16, 'guitar'));
+      }
+      if (layers.bass) {
+        addNote(buf, t, stepDur * 0.9, bassFreq, 0.28, 'bass');
+      }
+      if (layers.rhythm) {
+        if (beatInBar === 0 || beatInBar === 2) addDrum(buf, t, 'kick', 0.35);
+        else addDrum(buf, t, 'snare', 0.24);
+        addDrum(buf, t, 'hat', 0.1);
+      }
+    } else if (preset.rhythmType === 'hiphop') {
+      if (layers.bass && (beatInBar === 0 || beatInBar === 3)) {
+        addNote(buf, t, stepDur * 1.4, bassFreq, 0.34, 'bass');
+      }
+      if (layers.melody && beatInBar === 2) {
+        chord.forEach((f) => addNote(buf, t, 0.28, f, 0.13, 'piano'));
+      }
+      if (layers.rhythm) {
+        if (beatInBar === 0) addDrum(buf, t, 'kick', 0.42);
+        if (beatInBar === 2) addDrum(buf, t, 'snare', 0.3);
+        addDrum(buf, t, 'hat', 0.11);
+      }
+    } else if (preset.rhythmType === 'jazz') {
+      if (layers.bass && (beatInBar === 0 || beatInBar === 2)) {
+        addNote(buf, t, stepDur * 1.5, bassFreq * (beatInBar === 2 ? 1.12 : 1), 0.3, 'bass');
+      }
+      if (layers.melody) {
+        if (beatInBar === 0 || beatInBar === 3) {
+          chord.forEach((f) => addNote(buf, t, 0.35, f, 0.11, 'piano'));
         }
-        samples[startSample + i] += val * env;
+        if (beatInBar === 1) {
+          addNote(buf, t, stepDur * 1.2, melFreq, 0.18, 'piano');
+        }
+      }
+      if (layers.rhythm) {
+        addDrum(buf, t, 'hat', 0.12);
+      }
+    } else {
+      // Lo-Fi & Pop
+      if (layers.melody) {
+        if (beatInBar === 0) {
+          chord.forEach((f) => addNote(buf, t, stepDur * 2.8, f, 0.12, 'piano'));
+        }
+        if (beatInBar % 2 === 1) {
+          addNote(buf, t, stepDur * 1.2, melFreq, 0.19, 'piano');
+        }
+      }
+      if (layers.bass && (beatInBar === 0 || beatInBar === 2)) {
+        addNote(buf, t, stepDur * 1.6, bassFreq, 0.28, 'bass');
+      }
+      if (layers.rhythm) {
+        if (beatInBar === 0) addDrum(buf, t, 'kick', 0.32);
+        if (beatInBar === 2) addDrum(buf, t, 'snare', 0.19);
+        if (s % 2 === 1) addDrum(buf, t, 'hat', 0.09);
       }
     }
-
-    const buffer = new ArrayBuffer(44 + totalSamples * 2);
-    const view = new DataView(buffer);
-    const writeStr = (offset: number, str: string) => {
-      for (let i = 0; i < str.length; i++) {
-        view.setUint8(offset + i, str.charCodeAt(i));
-      }
-    };
-
-    writeStr(0, 'RIFF');
-    view.setUint32(4, 36 + totalSamples * 2, true);
-    writeStr(8, 'WAVE');
-    writeStr(12, 'fmt ');
-    view.setUint32(16, 16, true);
-    view.setUint16(20, 1, true);
-    view.setUint16(22, 1, true);
-    view.setUint32(24, sampleRate, true);
-    view.setUint32(28, sampleRate * 2, true);
-    view.setUint16(32, 2, true);
-    view.setUint16(34, 16, true);
-    writeStr(36, 'data');
-    view.setUint32(40, totalSamples * 2, true);
-
-    for (let i = 0; i < totalSamples; i++) {
-      const clamped = Math.max(-0.95, Math.min(0.95, samples[i]));
-      view.setInt16(44 + i * 2, Math.floor(clamped * 32767), true);
-    }
-
-    const blob = new Blob([buffer], {type: 'audio/wav'});
-    const url = URL.createObjectURL(blob);
-    this.fallbackBlobUrls.push(url);
-    return url;
   }
 
-  private startFallbackAudio(preset: AudioSynthPreset) {
-    this.stopFallbackAudio();
-    try {
-      const url = this.createFallbackWavUrl(preset);
-      const audio = new Audio(url);
-      audio.loop = true;
-      audio.volume = 0.7;
-      this.fallbackAudioEl = audio;
-      void audio.play().catch(() => {});
-    } catch {
-      // Ignore fallback failure
+  return encodePcmWavDataUri(buf);
+}
+
+function renderAmbientToWavUri(trackId: AmbientTrackId): string {
+  const durationSec = 8;
+  const buf = new Float32Array(durationSec * SAMPLE_RATE);
+
+  const lofiChords = [
+    [261.63, 329.63, 392.0, 493.88],
+    [220.0, 261.63, 329.63, 392.0],
+    [174.61, 220.0, 261.63, 329.63],
+    [196.0, 246.94, 293.66, 349.23],
+  ];
+  const pentNotes = [261.63, 293.66, 349.23, 392.0, 466.16, 523.25];
+
+  if (trackId === 'hujan-lofi') {
+    addRainLayer(buf, 0.16);
+    lofiChords.forEach((chord, idx) => {
+      chord.forEach((f) => addNote(buf, idx * 2, 2.2, f, 0.12, 'pad'));
+    });
+  } else if (trackId === 'angklung-pagi') {
+    addRainLayer(buf, 0.07);
+    for (let i = 0; i < 8; i++) {
+      const f = pentNotes[i % pentNotes.length];
+      addNote(buf, i * 1.0, 1.4, f, 0.22, 'gamelan');
+    }
+  } else {
+    lofiChords.forEach((chord, idx) => {
+      chord.forEach((f) => addNote(buf, idx * 2, 2.3, f * 0.75, 0.14, 'pad'));
+    });
+  }
+
+  return encodePcmWavDataUri(buf);
+}
+
+class CalmAudioEngine {
+  private previewAudio: HTMLAudioElement | null = null;
+  private ambientAudio: HTMLAudioElement | null = null;
+  private stepTimer: number | null = null;
+  private step = 0;
+  private activePreviewId: string | null = null;
+  private activeAmbientTrack: AmbientTrackId | null = null;
+  private ambientVolume = 0.65;
+
+  private wavCache = new Map<string, string>();
+  private ambientCache = new Map<AmbientTrackId, string>();
+  private onErrorCallback: ((message: string) => void) | null = null;
+
+  public setOnError(cb: (message: string) => void) {
+    this.onErrorCallback = cb;
+  }
+
+  public unlockSync() {
+    if (typeof window === 'undefined') return;
+    if (!this.previewAudio) {
+      this.previewAudio = new Audio();
+      this.previewAudio.loop = true;
+      this.previewAudio.volume = 0.85;
+    }
+    if (!this.ambientAudio) {
+      this.ambientAudio = new Audio();
+      this.ambientAudio.loop = true;
+      this.ambientAudio.volume = this.ambientVolume;
     }
   }
 
-  private stopFallbackAudio() {
-    if (this.fallbackAudioEl) {
-      this.fallbackAudioEl.pause();
-      this.fallbackAudioEl.src = '';
-      this.fallbackAudioEl = null;
-    }
-  }
-
-  private runWithRunningContext(presetForFallback: AudioSynthPreset, onReady: () => void) {
-    const ctx = this.unlockSync();
-    if (!ctx) {
-      this.startFallbackAudio(presetForFallback);
-      return;
-    }
-
-    if (ctx.state === 'running') {
-      onReady();
-      return;
-    }
-
-    void ctx
-      .resume()
-      .then(() => {
-        if (this.ctx && this.ctx.state === 'running') {
-          onReady();
-        } else {
-          this.startFallbackAudio(presetForFallback);
-        }
-      })
-      .catch(() => {
-        this.startFallbackAudio(presetForFallback);
+  private playAudioElement(el: HTMLAudioElement, uri: string, volume: number) {
+    el.pause();
+    el.src = uri;
+    el.loop = true;
+    el.volume = volume;
+    el.currentTime = 0;
+    const playPromise = el.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch(() => {
+        this.onErrorCallback?.(
+          'Browser menahan suara otomatis. Klik tombol Putar sekali lagi untuk mendengarkan.'
+        );
       });
+    }
   }
 
   public startGenrePreview(
@@ -308,266 +343,66 @@ class CalmAudioEngine {
     onStep?: (step: number) => void
   ) {
     this.stopPreview();
-    const ctx = this.unlockSync();
-    this.isPreviewPlaying = true;
+    this.unlockSync();
     this.activePreviewId = id;
     this.step = 0;
-    this.onStepCallback = onStep || null;
 
-    const stepMs = (60 / preset.bpm / 2) * 1000;
+    let uri = this.wavCache.get(id);
+    if (!uri) {
+      uri = renderPresetToWavUri(preset);
+      this.wavCache.set(id, uri);
+    }
 
-    const tick = () => {
-      if (!this.isPreviewPlaying || this.activePreviewId !== id) return;
-      const s = this.step;
-      const barIdx = Math.floor(s / 4) % preset.chordIntervals.length;
-      const beatInBar = s % 4;
+    if (this.previewAudio) {
+      this.playAudioElement(this.previewAudio, uri, 0.85);
+    }
 
-      const chord = preset.chordIntervals[barIdx];
-      const bassNote = preset.bassPattern[barIdx];
-
-      if (preset.rhythmType === 'reggae') {
-        if (beatInBar === 0) {
-          this.playTone(bassNote, 0.5, 'sine', 0.34, 0, 750);
-          this.playSoftPercussion('kick', 0.25);
-        }
-        if (beatInBar === 1 || beatInBar === 3) {
-          chord.forEach((f) => this.playTone(f, 0.16, 'triangle', 0.16, 0, 2400));
-        }
-        if (beatInBar === 2) {
-          this.playSoftPercussion('rim', 0.2);
-        }
-      } else if (preset.rhythmType === 'nusantara') {
-        const pent = preset.scale;
-        const note = pent[(s * 2 + barIdx) % pent.length];
-        this.playTone(note, 0.72, 'sine', 0.28, 0, 2800);
-        this.playTone(note, 0.65, 'triangle', 0.1, 0.005, 3200, 6);
-        this.playTone(note * 2, 0.35, 'sine', 0.09, 0.012, 3400);
-        if (s % 8 === 0) {
-          this.playTone(bassNote * 0.75, 1.4, 'sine', 0.32, 0, 550);
-        }
-      } else if (preset.rhythmType === 'klasik') {
-        const arpNote = chord[beatInBar % chord.length];
-        this.playTone(arpNote, 0.55, 'triangle', 0.24, 0, 2500);
-        this.playTone(arpNote * 2, 0.32, 'sine', 0.07, 0.01, 3000);
-        if (beatInBar === 0) {
-          this.playTone(bassNote, 0.75, 'triangle', 0.24, 0, 950);
-        }
-      } else if (preset.rhythmType === 'lofi') {
-        if (beatInBar === 0) {
-          chord.forEach((f) => this.playTone(f, 1.0, 'triangle', 0.13, 0, 1450));
-          this.playTone(bassNote, 0.75, 'sine', 0.28, 0, 650);
-          this.playSoftPercussion('kick', 0.24);
-        } else if (beatInBar === 2) {
-          this.playSoftPercussion('rim', 0.18);
-          const mel = preset.scale[(s + barIdx) % preset.scale.length];
-          this.playTone(mel, 0.45, 'sine', 0.18, 0, 1800);
-        }
-        if (s % 2 === 1) {
-          this.playSoftPercussion('hat', 0.14);
-        }
-        if (s % 4 === 0) {
-          this.playSoftRainTick(0.09);
-        }
-      } else if (preset.rhythmType === 'jazz') {
-        if (beatInBar === 0 || beatInBar === 2) {
-          this.playTone(bassNote * (beatInBar === 2 ? 1.12 : 1), 0.45, 'triangle', 0.28, 0, 850);
-        }
-        if (beatInBar === 0 || beatInBar === 3) {
-          chord.forEach((f) => this.playTone(f, 0.4, 'triangle', 0.13, 0, 2000));
-        }
-        const mel = preset.scale[(s * 3 + barIdx) % preset.scale.length];
-        if (beatInBar === 1) {
-          this.playTone(mel, 0.3, 'sine', 0.16, 0, 2200);
-        }
-        this.playSoftPercussion('hat', 0.15);
-      } else if (preset.rhythmType === 'hiphop') {
-        if (beatInBar === 0) {
-          this.playSoftPercussion('kick', 0.34);
-          this.playTone(bassNote, 0.55, 'sine', 0.34, 0, 650);
-        }
-        if (beatInBar === 2) {
-          this.playSoftPercussion('rim', 0.26);
-          chord.forEach((f) => this.playTone(f, 0.28, 'triangle', 0.14, 0, 1900));
-        }
-        this.playSoftPercussion('hat', 0.14);
-      } else if (preset.rhythmType === 'rock') {
-        if (beatInBar === 0 || beatInBar === 2) {
-          this.playSoftPercussion('kick', 0.3);
-        } else {
-          this.playSoftPercussion('rim', 0.24);
-        }
-        this.playTone(chord[beatInBar % chord.length], 0.26, 'sawtooth', 0.14, 0, 1850);
-        this.playTone(bassNote, 0.28, 'triangle', 0.25, 0, 750);
-      } else {
-        // Pop
-        if (beatInBar === 0) {
-          chord.forEach((f) => this.playTone(f, 0.55, 'triangle', 0.14, 0, 2300));
-          this.playTone(bassNote, 0.5, 'sine', 0.28, 0, 800);
-          this.playSoftPercussion('kick', 0.26);
-        }
-        if (beatInBar === 2) {
-          this.playSoftPercussion('rim', 0.2);
-        }
-        const mel = preset.scale[(s + barIdx) % preset.scale.length];
-        if (beatInBar % 2 === 1) {
-          this.playTone(mel, 0.28, 'triangle', 0.2, 0, 2500);
-        }
-      }
-
-      this.onStepCallback?.(s);
-      this.step = (s + 1) % 32;
-    };
-
-    const startLoop = () => {
-      if (!this.isPreviewPlaying || this.activePreviewId !== id) return;
-      tick();
-      this.loopTimer = window.setInterval(tick, stepMs);
-    };
-
-    if (ctx && ctx.state === 'running') {
-      startLoop();
-    } else {
-      this.runWithRunningContext(preset, startLoop);
+    if (onStep) {
+      const stepMs = (60 / preset.bpm / 2) * 1000;
+      onStep(0);
+      this.stepTimer = window.setInterval(() => {
+        this.step = (this.step + 1) % 32;
+        onStep(this.step);
+      }, stepMs);
     }
   }
 
   public startSoundLab(state: SoundLabState, onStep?: (step: number) => void) {
     this.stopPreview();
-    this.currentLabState = state;
-    this.currentLabBpm = state.bpm;
-    const genre = MUSIC_GENRES.find((g) => g.id === state.presetGenreId) || MUSIC_GENRES[0];
-    const ctx = this.unlockSync();
-
-    this.isPreviewPlaying = true;
+    this.unlockSync();
     this.activePreviewId = 'sound-lab';
     this.step = 0;
-    this.onStepCallback = onStep || null;
 
-    const tick = () => {
-      if (!this.isPreviewPlaying || this.activePreviewId !== 'sound-lab' || !this.currentLabState) {
-        return;
-      }
-      const liveState = this.currentLabState;
-      const liveGenre =
-        MUSIC_GENRES.find((g) => g.id === liveState.presetGenreId) || MUSIC_GENRES[0];
-      const preset = liveGenre.audioPreset;
+    const genre = MUSIC_GENRES.find((g) => g.id === state.presetGenreId) || MUSIC_GENRES[0];
+    const uri = renderPresetToWavUri(genre.audioPreset, state.layers, state.bpm);
 
-      const s = this.step;
-      const barIdx = Math.floor(s / 4) % preset.chordIntervals.length;
-      const beatInBar = s % 4;
-      const chord = preset.chordIntervals[barIdx];
-      const bassNote = preset.bassPattern[barIdx];
+    if (this.previewAudio) {
+      this.playAudioElement(this.previewAudio, uri, 0.85);
+    }
 
-      if (liveState.layers.melody) {
-        const mel = preset.scale[(s + barIdx) % preset.scale.length];
-        if (beatInBar === 0) {
-          chord.forEach((f) => this.playTone(f, 0.58, 'triangle', 0.13, 0, 2100));
-        }
-        this.playTone(
-          mel,
-          0.34,
-          preset.waveform === 'sawtooth' ? 'triangle' : preset.waveform,
-          0.22,
-          0,
-          2400
-        );
-      }
-
-      if (liveState.layers.bass && (beatInBar === 0 || beatInBar === 2)) {
-        this.playTone(bassNote, 0.48, 'sine', 0.3, 0, 720);
-      }
-
-      if (liveState.layers.rhythm) {
-        if (beatInBar === 0) this.playSoftPercussion('kick', 0.26);
-        if (beatInBar === 2) this.playSoftPercussion('rim', 0.2);
-        this.playSoftPercussion('hat', 0.13);
-      }
-
-      if (liveState.layers.rain && s % 2 === 0) {
-        this.playSoftRainTick(0.11);
-      }
-
-      this.onStepCallback?.(s);
-      this.step = (s + 1) % 32;
-    };
-
-    const startLoop = () => {
-      if (!this.isPreviewPlaying || this.activePreviewId !== 'sound-lab') return;
-      tick();
-      const stepMs = (60 / this.currentLabBpm / 2) * 1000;
-      this.loopTimer = window.setInterval(tick, stepMs);
-    };
-
-    if (ctx && ctx.state === 'running') {
-      startLoop();
-    } else {
-      this.runWithRunningContext(genre.audioPreset, startLoop);
+    if (onStep) {
+      const stepMs = (60 / state.bpm / 2) * 1000;
+      onStep(0);
+      this.stepTimer = window.setInterval(() => {
+        this.step = (this.step + 1) % 32;
+        onStep(this.step);
+      }, stepMs);
     }
   }
 
-  /**
-   * Updates Studio Campur Nada parameters smoothly without breaking audio context.
-   */
-  public updateSoundLab(state: SoundLabState) {
-    this.currentLabState = state;
-    if (this.isPreviewPlaying && this.activePreviewId === 'sound-lab' && state.bpm !== this.currentLabBpm) {
-      this.currentLabBpm = state.bpm;
-      if (this.loopTimer !== null) {
-        window.clearInterval(this.loopTimer);
-        const stepMs = (60 / state.bpm / 2) * 1000;
-        this.loopTimer = window.setInterval(() => {
-          if (!this.isPreviewPlaying || this.activePreviewId !== 'sound-lab' || !this.currentLabState) {
-            return;
-          }
-          const liveState = this.currentLabState;
-          const liveGenre =
-            MUSIC_GENRES.find((g) => g.id === liveState.presetGenreId) || MUSIC_GENRES[0];
-          const preset = liveGenre.audioPreset;
-          const s = this.step;
-          const barIdx = Math.floor(s / 4) % preset.chordIntervals.length;
-          const beatInBar = s % 4;
-          const chord = preset.chordIntervals[barIdx];
-          const bassNote = preset.bassPattern[barIdx];
-
-          if (liveState.layers.melody) {
-            const mel = preset.scale[(s + barIdx) % preset.scale.length];
-            if (beatInBar === 0) {
-              chord.forEach((f) => this.playTone(f, 0.58, 'triangle', 0.13, 0, 2100));
-            }
-            this.playTone(
-              mel,
-              0.34,
-              preset.waveform === 'sawtooth' ? 'triangle' : preset.waveform,
-              0.22,
-              0,
-              2400
-            );
-          }
-          if (liveState.layers.bass && (beatInBar === 0 || beatInBar === 2)) {
-            this.playTone(bassNote, 0.48, 'sine', 0.3, 0, 720);
-          }
-          if (liveState.layers.rhythm) {
-            if (beatInBar === 0) this.playSoftPercussion('kick', 0.26);
-            if (beatInBar === 2) this.playSoftPercussion('rim', 0.2);
-            this.playSoftPercussion('hat', 0.13);
-          }
-          if (liveState.layers.rain && s % 2 === 0) {
-            this.playSoftRainTick(0.11);
-          }
-          this.onStepCallback?.(s);
-          this.step = (s + 1) % 32;
-        }, stepMs);
-      }
-    }
+  public updateSoundLab(state: SoundLabState, onStep?: (step: number) => void) {
+    if (this.activePreviewId !== 'sound-lab') return;
+    this.startSoundLab(state, onStep);
   }
 
   public stopPreview() {
-    this.isPreviewPlaying = false;
     this.activePreviewId = null;
-    this.stopFallbackAudio();
-    if (this.loopTimer !== null) {
-      window.clearInterval(this.loopTimer);
-      this.loopTimer = null;
+    if (this.stepTimer !== null) {
+      window.clearInterval(this.stepTimer);
+      this.stepTimer = null;
+    }
+    if (this.previewAudio) {
+      this.previewAudio.pause();
     }
   }
 
@@ -577,166 +412,31 @@ class CalmAudioEngine {
 
   public startAmbient(trackId: AmbientTrackId) {
     this.stopAmbient();
-    const ctx = this.unlockSync();
+    this.unlockSync();
     this.activeAmbientTrack = trackId;
 
-    const launchAmbient = () => {
-      if (!this.ctx || this.ctx.state !== 'running' || this.activeAmbientTrack !== trackId) {
-        return;
-      }
-      const c = this.ctx;
-      const out = this.masterGain || c.destination;
+    let uri = this.ambientCache.get(trackId);
+    if (!uri) {
+      uri = renderAmbientToWavUri(trackId);
+      this.ambientCache.set(trackId, uri);
+    }
 
-      const masterGain = c.createGain();
-      masterGain.gain.setValueAtTime(this.ambientVolume, c.currentTime);
-      masterGain.connect(out);
-      this.ambientGain = masterGain;
-
-      if (trackId === 'hujan-lofi' || trackId === 'angklung-pagi') {
-        const length = c.sampleRate * 3;
-        const buffer = c.createBuffer(1, length, c.sampleRate);
-        const data = buffer.getChannelData(0);
-        let b0 = 0;
-        let b1 = 0;
-        let b2 = 0;
-        for (let i = 0; i < length; i++) {
-          const white = Math.random() * 2 - 1;
-          b0 = 0.997 * b0 + white * 0.029;
-          b1 = 0.985 * b1 + white * 0.032;
-          b2 = 0.95 * b2 + white * 0.048;
-          data[i] = (b0 + b1 + b2) * 0.28;
-        }
-        const src = c.createBufferSource();
-        src.buffer = buffer;
-        src.loop = true;
-
-        const filter = c.createBiquadFilter();
-        filter.type = 'lowpass';
-        filter.frequency.setValueAtTime(trackId === 'hujan-lofi' ? 1200 : 850, c.currentTime);
-
-        const rainGain = c.createGain();
-        rainGain.gain.setValueAtTime(trackId === 'hujan-lofi' ? 0.5 : 0.25, c.currentTime);
-
-        src.connect(filter);
-        filter.connect(rainGain);
-        rainGain.connect(masterGain);
-        src.start();
-        this.ambientNoiseSource = src;
-      }
-
-      let ambientStep = 0;
-      const lofiChords = [
-        [261.63, 329.63, 392.0, 493.88],
-        [220.0, 261.63, 329.63, 392.0],
-        [174.61, 220.0, 261.63, 329.63],
-        [196.0, 246.94, 293.66, 349.23],
-      ];
-      const pentNotes = [261.63, 293.66, 349.23, 392.0, 466.16, 523.25];
-
-      const playAmbientStep = () => {
-        if (this.activeAmbientTrack !== trackId || !this.ctx || !this.ambientGain) return;
-        const now = this.ctx.currentTime + 0.02;
-
-        const playPadNote = (freq: number, dur: number, vol: number) => {
-          if (!this.ctx || !this.ambientGain) return;
-          const osc = this.ctx.createOscillator();
-          const g = this.ctx.createGain();
-          osc.type = 'sine';
-          osc.frequency.setValueAtTime(freq, now);
-          g.gain.setValueAtTime(0.0001, now);
-          g.gain.linearRampToValueAtTime(vol, now + 0.45);
-          g.gain.exponentialRampToValueAtTime(0.0001, now + dur);
-          osc.connect(g);
-          g.connect(this.ambientGain);
-          osc.start(now);
-          osc.stop(now + dur + 0.1);
-        };
-
-        if (trackId === 'hujan-lofi') {
-          const chord = lofiChords[ambientStep % lofiChords.length];
-          chord.forEach((f) => playPadNote(f, 3.2, 0.18));
-        } else if (trackId === 'angklung-pagi') {
-          const n1 = pentNotes[ambientStep % pentNotes.length];
-          const n2 = pentNotes[(ambientStep + 2) % pentNotes.length];
-          playPadNote(n1, 2.5, 0.26);
-          window.setTimeout(() => {
-            if (this.activeAmbientTrack === 'angklung-pagi') {
-              playPadNote(n2, 2.3, 0.2);
-            }
-          }, 650);
-        } else {
-          const chord = lofiChords[ambientStep % lofiChords.length];
-          chord.forEach((f) => playPadNote(f * 0.75, 4.0, 0.2));
-        }
-
-        ambientStep++;
-      };
-
-      playAmbientStep();
-      this.ambientTimer = window.setInterval(
-        playAmbientStep,
-        trackId === 'angklung-pagi' ? 2300 : 3200
-      );
-    };
-
-    if (ctx && ctx.state === 'running') {
-      launchAmbient();
-    } else if (ctx) {
-      void ctx.resume().then(() => {
-        if (this.ctx && this.ctx.state === 'running') {
-          launchAmbient();
-        } else {
-          const fallbackPreset =
-            trackId === 'angklung-pagi'
-              ? MUSIC_GENRES[7].audioPreset
-              : MUSIC_GENRES[0].audioPreset;
-          try {
-            const url = this.createFallbackWavUrl(fallbackPreset);
-            const audio = new Audio(url);
-            audio.loop = true;
-            audio.volume = this.ambientVolume;
-            this.fallbackAmbientEl = audio;
-            void audio.play().catch(() => {});
-          } catch {
-            // Ignore
-          }
-        }
-      });
+    if (this.ambientAudio) {
+      this.playAudioElement(this.ambientAudio, uri, this.ambientVolume);
     }
   }
 
   public setAmbientVolume(val: number) {
-    this.ambientVolume = Math.max(0.05, Math.min(0.9, val));
-    if (this.ambientGain && this.ctx) {
-      this.ambientGain.gain.setTargetAtTime(this.ambientVolume, this.ctx.currentTime, 0.08);
-    }
-    if (this.fallbackAmbientEl) {
-      this.fallbackAmbientEl.volume = this.ambientVolume;
+    this.ambientVolume = Math.max(0.05, Math.min(1, val));
+    if (this.ambientAudio) {
+      this.ambientAudio.volume = this.ambientVolume;
     }
   }
 
   public stopAmbient() {
     this.activeAmbientTrack = null;
-    if (this.ambientTimer !== null) {
-      window.clearInterval(this.ambientTimer);
-      this.ambientTimer = null;
-    }
-    if (this.ambientNoiseSource) {
-      try {
-        this.ambientNoiseSource.stop();
-      } catch {
-        // Ignore already stopped
-      }
-      this.ambientNoiseSource = null;
-    }
-    if (this.ambientGain) {
-      this.ambientGain.disconnect();
-      this.ambientGain = null;
-    }
-    if (this.fallbackAmbientEl) {
-      this.fallbackAmbientEl.pause();
-      this.fallbackAmbientEl.src = '';
-      this.fallbackAmbientEl = null;
+    if (this.ambientAudio) {
+      this.ambientAudio.pause();
     }
   }
 }

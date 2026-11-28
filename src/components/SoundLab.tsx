@@ -65,15 +65,22 @@ export const SoundLab: React.FC<SoundLabProps> = ({
     };
     setLabState(nextState);
     if (isPlaying) {
-      audioEngine.updateSoundLab(nextState);
+      audioEngine.updateSoundLab(nextState, (step) => setCurrentStep(step));
     }
   };
+
+  const bpmDebounceRef = React.useRef<number | null>(null);
 
   const handleBpmChange = (newBpm: number) => {
     const nextState: SoundLabState = {...labState, bpm: newBpm};
     setLabState(nextState);
     if (isPlaying) {
-      audioEngine.updateSoundLab(nextState);
+      if (bpmDebounceRef.current !== null) {
+        window.clearTimeout(bpmDebounceRef.current);
+      }
+      bpmDebounceRef.current = window.setTimeout(() => {
+        audioEngine.updateSoundLab(nextState, (step) => setCurrentStep(step));
+      }, 150);
     }
   };
 
@@ -87,7 +94,7 @@ export const SoundLab: React.FC<SoundLabProps> = ({
     };
     setLabState(nextState);
     if (isPlaying) {
-      audioEngine.updateSoundLab(nextState);
+      audioEngine.updateSoundLab(nextState, (step) => setCurrentStep(step));
     }
   };
 

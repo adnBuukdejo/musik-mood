@@ -106,6 +106,10 @@ export default function App() {
     setToastMessage(msg);
   }, []);
 
+  useEffect(() => {
+    audioEngine.setOnError((msg) => showToast(msg));
+  }, [showToast]);
+
   // Compute unlocked badges dynamically from progress
   const unlockedBadges = useMemo(() => {
     const earned: string[] = [];
@@ -124,22 +128,22 @@ export default function App() {
   useEffect(() => {
     if (progress.breakIntervalMin <= 0) return;
     const interval = window.setInterval(() => {
-      setSecondsUntilBreak((prev) => {
-        if (prev <= 1) {
-          setIsBreakAlertMode(true);
-          setRestModalOpen(true);
-          if (!activeAmbientTrack) {
-            audioEngine.startAmbient('hujan-lofi');
-            setActiveAmbientTrack('hujan-lofi');
-          }
-          return progress.breakIntervalMin * 60;
-        }
-        return prev - 1;
-      });
+      setSecondsUntilBreak((prev) => Math.max(0, prev - 1));
     }, 1000);
 
     return () => window.clearInterval(interval);
-  }, [progress.breakIntervalMin, activeAmbientTrack]);
+  }, [progress.breakIntervalMin]);
+
+  useEffect(() => {
+    if (progress.breakIntervalMin <= 0 || secondsUntilBreak > 0) return;
+    setIsBreakAlertMode(true);
+    setRestModalOpen(true);
+    setSecondsUntilBreak(progress.breakIntervalMin * 60);
+    if (!activeAmbientTrack) {
+      audioEngine.startAmbient('hujan-lofi');
+      setActiveAmbientTrack('hujan-lofi');
+    }
+  }, [secondsUntilBreak, progress.breakIntervalMin, activeAmbientTrack]);
 
   // Stop audio on unmount
   useEffect(() => {
